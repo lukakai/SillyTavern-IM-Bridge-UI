@@ -8,10 +8,18 @@ const ENABLED_KEY = "st-im-bridge.web-relay.enabled";
 const WORKER_KEY = "st-im-bridge.web-relay.worker-id";
 const SETTINGS_BACKUP_KEY = "st-im-bridge.global-settings.backup.v1";
 const PRESET_PANEL_ROOT_ID = "th-orb-prism-v2";
-const RELAY_VERSION = "1.3.0";
+const RELAY_VERSION = "1.4.2";
+// Advertised to the server: "cancel" = can stop an in-flight ST generation and settle the job.
+// "job-proof": records a job-bound proof of which chat messages this job produced (see finalizeProof).
+const CAPABILITIES = ["cancel", "save-confirm", "job-proof"];
+// Written into `extra` of every message a job produced; the server only cleans up / adopts messages carrying the job id.
+const JOB_OWNER_KEY = "imBridgeJob";
 const POLL_WAIT_MS = 25_000;
 const RETRY_DELAY_MS = 3_000;
 const GENERATION_IDLE_WAIT_MS = 300_000;
+// While a job is active the server pushes stop requests through the heartbeat response, so keep it short.
+const HEARTBEAT_ACTIVE_MS = 2_000;
+const STOP_SETTLE_WAIT_MS = 60_000;
 
 let csrfTokenCache = null;
 let loopController = null;
@@ -123,10 +131,80 @@ async function relayApi(path, body, signal) {
   return response.json();
 }
 
+// Must stay identical to fnv1a32 in the server (chat-reconcile.ts): the server compares it with the saved reply.
+function fnv1a32(text) {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+// Must stay identical to messageSignature/bodyHash in the server (chat-reconcile.ts). They describe what ST saved
+// (role, name, text, date), never what the user typed, so macros/regex/prompt transformations cannot cause mismatches.
+function messageSignature(message) {
+  return JSON.stringify([
+    Boolean(message?.is_user),
+    Boolean(message?.is_system),
+    typeof message?.name === "string" ? message.name : "",
+    typeof message?.mes === "string" ? message.mes : "",
+    message?.send_date === undefined || message?.send_date === null ? "" : String(message.send_date),
+  ]);
+}
+
+function bodyHash(chat) {
+  return fnv1a32(chat.map(messageSignature).join("\n"));
+}
+
+class JobCancelled extends Error {
+  constructor() {
+    super("job cancelled");
+    this.name = "JobCancelled";
+  }
+}
+
+// State of the single job this page is executing (the page runs one job at a time).
+const jobControl = { id: null, cancelRequested: false, stopApplied: false, generating: false, baseline: null };
+
+function checkCancel() {
+  if (jobControl.cancelRequested) throw new JobCancelled();
+}
+
+function clickStopButton() {
+  const stopButton = document.querySelector("#mes_stop");
+  if (!stopButton) return false;
+  const style = getComputedStyle(stopButton);
+  if (style.display === "none" || style.visibility === "hidden") return false;
+  stopButton.click();
+  return true;
+}
+
+// Stop ST's own generation. context.stopGeneration() is ST's real stop (aborts the streaming processor and the
+// request controller, same as the stop button; verified in SillyTavern 1.15.0 st-context.js / script.js).
+// If a different ST build lacks it, fall back to clicking the visible stop button.
+function applyStop() {
+  if (!jobControl.generating || !generationBusy()) return;
+  try {
+    const context = getContext();
+    const stopped = typeof context.stopGeneration === "function" ? context.stopGeneration() : clickStopButton();
+    if (stopped !== false) jobControl.stopApplied = true;
+  } catch (error) {
+    console.warn("[IM Bridge Relay] stop failed", error);
+  }
+}
+
+function requestCancel(jobId) {
+  if (jobControl.id !== jobId || jobControl.cancelRequested) return;
+  jobControl.cancelRequested = true;
+  applyStop();
+}
+
 function identity(extra = {}) {
   return {
     workerId: workerId(),
     relayVersion: RELAY_VERSION,
+    capabilities: CAPABILITIES,
     pageUrl: pageUrl(),
     pageInstanceId,
     ...extra,
@@ -591,13 +669,19 @@ async function ensureAppReady() {
   }, 60_000, "SillyTavern 尚未完成角色列表初始化");
 }
 
-async function ensureGenerationIdle() {
-  await waitUntil(() => !generationBusy(), GENERATION_IDLE_WAIT_MS, "酒馆页面已有生成任务，等待空闲超时");
+async function ensureGenerationIdle({ cancelAware = false } = {}) {
+  await waitUntil(
+    () => (cancelAware && jobControl.cancelRequested) || !generationBusy(),
+    GENERATION_IDLE_WAIT_MS,
+    "酒馆页面已有生成任务，等待空闲超时",
+  );
+  if (cancelAware) checkCancel();
 }
 
 async function ensureTarget(job) {
+  checkCancel();
   await ensureAppReady();
-  await ensureGenerationIdle();
+  await ensureGenerationIdle({ cancelAware: true });
   let context = getContext();
   const characterIndex = context.characters.findIndex((character) => character?.avatar === job.avatar);
   if (characterIndex < 0) throw new Error(`酒馆网页未找到角色：${job.characterName} (${job.avatar})`);
@@ -605,6 +689,7 @@ async function ensureTarget(job) {
   if (String(context.characterId) !== String(characterIndex)) {
     await context.selectCharacterById(characterIndex, { switchMenu: false });
   }
+  checkCancel();
 
   context = getContext();
   if (normalizeChatId(context.chatId) !== normalizeChatId(job.chatFile)) {
@@ -615,6 +700,7 @@ async function ensureTarget(job) {
   // swipe selection, compact/enhanced generation). Always refresh the in-memory
   // page state before running the native prompt pipeline.
   context = getContext();
+  checkCancel();
   await context.reloadCurrentChat();
 
   await waitUntil(() => {
@@ -623,7 +709,16 @@ async function ensureTarget(job) {
   }, 30_000, "酒馆网页切换到目标角色/会话超时");
 
   context = getContext();
+  checkCancel();
   if (context.onlineStatus === "no_connection") throw new Error("酒馆网页的模型 API 当前未连接");
+  // The chat this job starts from (page memory was just reloaded from ST's file). The server compares this with
+  // its own pre-job backup, so a job that started from a different state can never be cleaned up or adopted.
+  jobControl.baseline = {
+    hash: bodyHash(context.chat),
+    length: context.chat.length,
+    lastSignature: context.chat.length > 0 ? messageSignature(context.chat[context.chat.length - 1]) : null,
+    lastRef: context.chat.length > 0 ? context.chat[context.chat.length - 1] : null,
+  };
   return context;
 }
 
@@ -663,14 +758,146 @@ function latestAssistant(context) {
   return null;
 }
 
+async function saveChatNow(context) {
+  // Report completion only after ST itself has flushed the chat file.
+  if (typeof context.saveChat === "function") await context.saveChat();
+}
+
+/**
+ * The messages THIS job produced, by position and identity.
+ *  - send: everything after the chat the job started from
+ *  - regenerate: from the reply being replaced onward; if ST left that exact reply untouched (same message object, same
+ *    content: a no-op), nothing was produced, so the region starts after it and is empty
+ * Never a text comparison: a genuinely new reply that reads the same as an earlier one is still owned.
+ */
+function ownedRegion(context, job) {
+  const baseline = jobControl.baseline;
+  if (!baseline) return null;
+  let ownedFrom = job.operation === "send" ? baseline.length : baseline.length - 1;
+  if (ownedFrom < 0 || context.chat.length < ownedFrom) return null;
+  if (job.operation === "regenerate") {
+    const first = context.chat[ownedFrom];
+    if (first && first === baseline.lastRef && messageSignature(first) === baseline.lastSignature) {
+      ownedFrom = baseline.length;
+    }
+  }
+  return { ownedFrom, owned: context.chat.slice(ownedFrom) };
+}
+
+// What the job produced, reported to the server. It looks ONLY inside the owned region: when ST left a blank assistant
+// message (or nothing) the answer is "no reply", never the latest non-empty assistant further back in the chat, which
+// would be a previous turn's reply.
+function describeOwnedResult(context, job) {
+  const target = currentTarget(context);
+  const region = ownedRegion(context, job);
+  let found = null;
+  if (region) {
+    for (let offset = region.owned.length - 1; offset >= 0; offset -= 1) {
+      const message = region.owned[offset];
+      if (!message?.is_system && !message?.is_user && typeof message?.mes === "string" && message.mes.trim()) {
+        found = { index: region.ownedFrom + offset, message };
+        break;
+      }
+    }
+  }
+  return {
+    messageIndex: found ? found.index : null,
+    replyHash: found ? fnv1a32(String(found.message.mes)) : null,
+    replyLength: found ? String(found.message.mes).length : 0,
+    emptyReply: !found,
+    chatId: target.chatId,
+    characterAvatar: target.avatar,
+  };
+}
+
+/**
+ * Job-bound ownership proof, built from this page's own memory (the only writer this job controls):
+ *  - the messages this job produced are exactly those after the baseline (send) / the replaced reply onward
+ *    (regenerate); each gets the job id in `extra`, then the chat is saved so ST's file carries the marker
+ *  - the baseline and final fingerprints let the server verify that the page started from the backed-up chat and that
+ *    ST's file still equals what the page last saved (nothing was written by anyone else afterwards)
+ * Nothing is saved when the job produced no message, so an idle failure never overwrites someone else's write.
+ */
+async function finalizeProof(job) {
+  const baseline = jobControl.baseline;
+  if (!baseline) return null;
+  const context = getContext();
+  const target = currentTarget(context);
+  if (target.avatar !== job.avatar || normalizeChatId(target.chatId) !== normalizeChatId(job.chatFile)) return null;
+  const region = ownedRegion(context, job);
+  if (!region) return null;
+  if (region.owned.length > 0) {
+    for (const message of region.owned) {
+      const extra = message.extra && typeof message.extra === "object" ? message.extra : {};
+      message.extra = { ...extra, [JOB_OWNER_KEY]: job.id };
+    }
+    await saveChatNow(context);
+  }
+  return {
+    baselineHash: baseline.hash,
+    baselineLength: baseline.length,
+    finalHash: bodyHash(context.chat),
+    finalLength: context.chat.length,
+    ownedFrom: region.ownedFrom,
+  };
+}
+
+async function tryFinalizeProof(job) {
+  try {
+    return await finalizeProof(job);
+  } catch (error) {
+    console.warn("[IM Bridge Relay] could not record the job proof", error);
+    return null;
+  }
+}
+
+function clearUnsentDraft(job) {
+  const textarea = document.querySelector("#send_textarea");
+  if (textarea instanceof HTMLTextAreaElement && job.text && textarea.value === String(job.text)) {
+    textarea.value = "";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+}
+
+// After a stop, wait until ST is really idle before the job is reported as settled.
+async function waitForSettledIdle() {
+  const started = Date.now();
+  while (generationBusy()) {
+    if (jobControl.cancelRequested) applyStop();
+    if (Date.now() - started > STOP_SETTLE_WAIT_MS) {
+      throw Object.assign(new Error("酒馆网页在限定时间内没有停止生成"), { unsettled: true });
+    }
+    await delay(300);
+  }
+}
+
+async function reportRelay(path, body) {
+  const result = await relayApi(path, body);
+  if (result?.late) {
+    console.warn("[IM Bridge Relay] server had already settled this job; report ignored", path);
+  }
+  return result;
+}
+
 async function executeJob(job) {
   let heartbeatTimer = null;
   activeJobId = job.id;
+  jobControl.id = job.id;
+  jobControl.cancelRequested = false;
+  jobControl.stopApplied = false;
+  jobControl.generating = false;
+  jobControl.baseline = null;
   const generationJob = job.operation === "send" || job.operation === "regenerate";
   notify({ phase: generationJob ? "generating" : "configuring", activeJobId: job.id, lastError: null });
-  const sendHeartbeat = () => relayApi("/web-relay/heartbeat", identity({ activeJobId: job.id }))
-    .catch((error) => console.warn("[IM Bridge Relay] heartbeat during generation failed", error));
-  heartbeatTimer = setInterval(sendHeartbeat, 10_000);
+  const sendHeartbeat = async () => {
+    try {
+      const status = await relayApi("/web-relay/heartbeat", identity({ activeJobId: job.id }));
+      if (Array.isArray(status?.cancelJobIds) && status.cancelJobIds.includes(job.id)) requestCancel(job.id);
+    } catch (error) {
+      console.warn("[IM Bridge Relay] heartbeat during generation failed", error);
+    }
+  };
+  heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_ACTIVE_MS);
 
   try {
     if (job.operation === "relay_refresh") {
@@ -694,27 +921,45 @@ async function executeJob(job) {
     // idle. Force the native prompt pipeline to fetch the latest saved data.
     worldInfoCache.clear();
     const restoreModel = applyTemporaryModelOverride(context, job.modelOverride);
+    let generateError = null;
     try {
+      checkCancel();
       if (job.operation === "send") {
         const textarea = document.querySelector("#send_textarea");
         if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("酒馆网页未找到消息输入框");
         if (textarea.value.trim()) throw new Error("专用中继页面存在未发送的草稿，请先清空输入框");
         textarea.value = String(job.text ?? "");
         textarea.dispatchEvent(new Event("input", { bubbles: true }));
-        await context.generate("normal");
       } else if (job.operation === "regenerate") {
         const before = latestAssistant(context);
         if (!before) throw new Error("当前会话没有可重新生成的角色回复");
-        await context.generate("regenerate");
       } else {
         throw new Error(`不支持的网页中继操作：${job.operation}`);
       }
 
+      // From here ST may be generating. A stop request is applied every 300 ms until generate() returns, so a
+      // stop that arrives before ST has created its abort controller is not lost.
+      jobControl.generating = true;
+      const stopper = setInterval(() => {
+        if (jobControl.cancelRequested) applyStop();
+      }, 300);
+      try {
+        await context.generate(job.operation === "send" ? "normal" : "regenerate");
+      } catch (error) {
+        generateError = error;
+      } finally {
+        clearInterval(stopper);
+      }
+      if (generateError && !jobControl.cancelRequested) throw generateError;
+
       // Auto-continue may start immediately after Generate() resolves.
       await delay(150);
-      await ensureGenerationIdle();
+      if (jobControl.cancelRequested) await waitForSettledIdle();
+      else await ensureGenerationIdle();
     } finally {
+      jobControl.generating = false;
       restoreModel();
+      if (job.operation === "send") clearUnsentDraft(job);
     }
 
     const resultContext = getContext();
@@ -722,21 +967,62 @@ async function executeJob(job) {
     if (target.avatar !== job.avatar || normalizeChatId(target.chatId) !== normalizeChatId(job.chatFile)) {
       throw new Error("生成过程中酒馆页面的角色或会话发生变化");
     }
-    const assistant = latestAssistant(resultContext);
-    if (!assistant) throw new Error("生成结束后没有找到角色回复");
-    await relayApi(`/web-relay/jobs/${encodeURIComponent(job.id)}/complete`, {
+
+    // A stop that really aborted ST (or an error caused by it) settles the job as cancelled. A stop that
+    // arrived after ST had already finished is not applied: the job completes normally and the server
+    // resolves the race in favour of the finished reply.
+    if (jobControl.cancelRequested && (jobControl.stopApplied || generateError)) {
+      const proof = await tryFinalizeProof(job);
+      await reportRelay(`/web-relay/jobs/${encodeURIComponent(job.id)}/cancelled`, {
+        ...identity(),
+        ...describeOwnedResult(getContext(), job),
+        proof,
+        stopApplied: jobControl.stopApplied,
+        neverStarted: false,
+      });
+      notify({ phase: "online", lastSeenAt: new Date().toISOString(), lastError: null });
+      return;
+    }
+
+    // No "latest assistant" lookup here: a blank or missing reply is a valid outcome that the server judges from the
+    // job's own messages; looking back for any non-empty assistant message would return a previous turn's reply.
+    const proof = await finalizeProof(job);
+    if (!proof) throw new Error("无法记录本次生成的归属证明，结果无法确认属于本次生成");
+    await reportRelay(`/web-relay/jobs/${encodeURIComponent(job.id)}/complete`, {
       ...identity(),
-      messageIndex: assistant.index,
-      chatId: target.chatId,
-      characterAvatar: target.avatar,
+      ...describeOwnedResult(getContext(), job),
+      proof,
     });
     notify({ phase: "online", lastSeenAt: new Date().toISOString(), lastError: null });
   } catch (error) {
+    if (error instanceof JobCancelled) {
+      // Cancelled before ST was asked to generate anything: nothing was written by this job.
+      try {
+        if (job.operation === "send") clearUnsentDraft(job);
+        await reportRelay(`/web-relay/jobs/${encodeURIComponent(job.id)}/cancelled`, {
+          ...identity(),
+          proof: await tryFinalizeProof(job),
+          stopApplied: false,
+          neverStarted: true,
+        });
+        notify({ phase: "online", lastSeenAt: new Date().toISOString(), lastError: null });
+      } catch (reportError) {
+        console.error("[IM Bridge Relay] failed to report cancelled job", reportError);
+        notify({ phase: "error", lastError: reportError instanceof Error ? reportError.message : String(reportError) });
+      }
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
+    // If ST is still generating we cannot claim the job is settled; the server then reports an uncertain outcome.
+    const stillBusy = error?.unsettled === true || (generationJob && generationBusy());
+    // Only a page that is idle can vouch for what it wrote; a busy page reports "unsettled" without a proof.
+    const proof = stillBusy || !generationJob ? null : await tryFinalizeProof(job);
     try {
-      await relayApi(`/web-relay/jobs/${encodeURIComponent(job.id)}/fail`, {
+      await reportRelay(`/web-relay/jobs/${encodeURIComponent(job.id)}/fail`, {
         ...identity(),
         message,
+        proof,
+        settled: !stillBusy,
       });
     } catch (reportError) {
       console.error("[IM Bridge Relay] failed to report job error", reportError);
@@ -745,6 +1031,8 @@ async function executeJob(job) {
   } finally {
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     activeJobId = null;
+    jobControl.id = null;
+    jobControl.cancelRequested = false;
     notify({ activeJobId: null });
   }
 }
