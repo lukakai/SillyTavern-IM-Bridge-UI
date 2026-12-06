@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import { createServer } from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,6 +13,8 @@ const DEFAULT_KEYCHAIN_ACCOUNT = "relay-control";
 const DEFAULT_LABEL = "com.lukakai.sillytavern-im-bridge-relay";
 const MAX_BODY_BYTES = 1024;
 const ACTIONS = new Set(["start", "stop", "restart", "refresh"]);
+const AUTH_WINDOW_MS = 60_000;
+const AUTH_MAX_FAILURES = 10;
 
 function expandHome(value) {
   const text = String(value ?? "").trim();
@@ -44,6 +47,7 @@ function loadConfig() {
     port,
     label,
     runnerPlistPath,
+    allowPublic: control.allowPublic === true,
     keychainService: String(control.keychainService ?? DEFAULT_KEYCHAIN_SERVICE),
     keychainAccount: String(control.keychainAccount ?? DEFAULT_KEYCHAIN_ACCOUNT),
   };
@@ -76,7 +80,8 @@ async function status(config) {
   const pid = Number(output.match(/\bpid = (\d+)/)?.[1] ?? 0) || null;
   return {
     reachable: true,
-    state: result.ok && /\bstate = running\b/.test(output) ? "running" : result.ok ? "stopped" : "stopped",
+    loaded: result.ok,
+    state: result.ok && /\bstate = running\b/.test(output) ? "running" : "stopped",
     label: config.label,
     pid,
     message: result.ok ? null : "无头浏览器服务未加载或已停止",
@@ -85,14 +90,24 @@ async function status(config) {
 
 async function execute(config, action) {
   const serviceTarget = target(config);
+  const current = await status(config);
   let result;
   if (action === "stop") {
+    if (!current.loaded) {
+      return { ...current, state: "stopped", pid: null };
+    }
     // bootout removes the job from launchd, so a KeepAlive runner cannot
     // silently start again after Telegram reports it stopped.
     result = await run("/bin/launchctl", ["bootout", serviceTarget]);
+  } else if (action === "start") {
+    if (current.state === "running") {
+      return current;
+    }
+    result = current.loaded
+      ? await run("/bin/launchctl", ["kickstart", serviceTarget])
+      : await run("/bin/launchctl", ["bootstrap", `gui/${process.getuid()}`, config.runnerPlistPath]);
   } else {
-    const current = await status(config);
-    result = current.state === "running"
+    result = current.loaded
       ? await run("/bin/launchctl", ["kickstart", "-k", serviceTarget])
       : await run("/bin/launchctl", ["bootstrap", `gui/${process.getuid()}`, config.runnerPlistPath]);
   }
@@ -102,6 +117,24 @@ async function execute(config, action) {
   }
   const updated = await status(config);
   return action === "stop" ? { ...updated, state: "stopped", pid: null } : updated;
+}
+
+function isPrivateOrLocalAddress(rawAddress) {
+  const addr = String(rawAddress ?? "").replace(/^::ffff:/i, "").trim();
+  if (!addr || addr === "127.0.0.1" || addr === "::1") return true;
+  if (/^10\./.test(addr) || /^192\.168\./.test(addr) || /^127\./.test(addr)) return true;
+  const m172 = addr.match(/^172\.(\d+)\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  const m100 = addr.match(/^100\.(\d+)\./);
+  if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true;
+  if (/^(fc|fd|fe80:)/i.test(addr)) return true;
+  return false;
+}
+
+function verifyBearerHeader(authorization, expectedToken) {
+  const expected = crypto.createHash("sha256").update(`Bearer ${expectedToken}`, "utf8").digest();
+  const actual = crypto.createHash("sha256").update(String(authorization ?? ""), "utf8").digest();
+  return crypto.timingSafeEqual(expected, actual);
 }
 
 function reply(res, statusCode, payload) {
@@ -133,12 +166,34 @@ function readJson(req) {
 async function main() {
   const config = loadConfig();
   const token = await readToken(config);
+  const authFailures = new Map();
   const server = createServer(async (req, res) => {
+    const remoteIp = String(req.socket?.remoteAddress ?? "unknown");
+    if (!config.allowPublic && !isPrivateOrLocalAddress(remoteIp)) {
+      reply(res, 403, { error: "forbidden_network" });
+      return;
+    }
+    const now = Date.now();
+    if (authFailures.size > 200) {
+      for (const [ip, bucket] of authFailures) {
+        if (bucket.resetAt <= now) authFailures.delete(ip);
+      }
+    }
+    const bucket = authFailures.get(remoteIp);
+    if (bucket && bucket.resetAt > now && bucket.count >= AUTH_MAX_FAILURES) {
+      reply(res, 429, { error: "rate_limited" });
+      return;
+    }
     const authorization = String(req.headers.authorization ?? "");
-    if (authorization !== `Bearer ${token}`) {
+    if (!verifyBearerHeader(authorization, token)) {
+      const nextBucket = !bucket || bucket.resetAt <= now
+        ? { count: 1, resetAt: now + AUTH_WINDOW_MS }
+        : { count: bucket.count + 1, resetAt: bucket.resetAt };
+      authFailures.set(remoteIp, nextBucket);
       reply(res, 401, { error: "unauthorized" });
       return;
     }
+    authFailures.delete(remoteIp);
     try {
       if (req.method === "GET" && req.url === "/v1/status") {
         reply(res, 200, await status(config));

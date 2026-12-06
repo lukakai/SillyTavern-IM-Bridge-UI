@@ -8,10 +8,11 @@ const ENABLED_KEY = "st-im-bridge.web-relay.enabled";
 const WORKER_KEY = "st-im-bridge.web-relay.worker-id";
 const SETTINGS_BACKUP_KEY = "st-im-bridge.global-settings.backup.v1";
 const PRESET_PANEL_ROOT_ID = "th-orb-prism-v2";
-const RELAY_VERSION = "1.4.2";
+const RELAY_VERSION = "1.4.3";
 // Advertised to the server: "cancel" = can stop an in-flight ST generation and settle the job.
 // "job-proof": records a job-bound proof of which chat messages this job produced (see finalizeProof).
-const CAPABILITIES = ["cancel", "save-confirm", "job-proof"];
+// "stream-preview": pushes live assistant text previews over active heartbeats while generating.
+const CAPABILITIES = ["cancel", "save-confirm", "job-proof", "stream-preview"];
 // Written into `extra` of every message a job produced; the server only cleans up / adopts messages carrying the job id.
 const JOB_OWNER_KEY = "imBridgeJob";
 const POLL_WAIT_MS = 25_000;
@@ -686,22 +687,26 @@ async function ensureTarget(job) {
   const characterIndex = context.characters.findIndex((character) => character?.avatar === job.avatar);
   if (characterIndex < 0) throw new Error(`酒馆网页未找到角色：${job.characterName} (${job.avatar})`);
 
-  if (String(context.characterId) !== String(characterIndex)) {
+  const switchedCharacter = String(context.characterId) !== String(characterIndex);
+  if (switchedCharacter) {
     await context.selectCharacterById(characterIndex, { switchMenu: false });
   }
   checkCancel();
 
   context = getContext();
-  if (normalizeChatId(context.chatId) !== normalizeChatId(job.chatFile)) {
+  const switchedChat = normalizeChatId(context.chatId) !== normalizeChatId(job.chatFile);
+  if (switchedChat) {
     await context.openCharacterChat(job.chatFile);
   }
 
   // The server plugin can edit this chat while the relay tab is idle (TG edit,
-  // swipe selection, compact/enhanced generation). Always refresh the in-memory
-  // page state before running the native prompt pipeline.
+  // swipe selection, compact/enhanced generation). Reload when staying on the
+  // same target; switching character/chat already loaded the fresh file from ST.
   context = getContext();
   checkCancel();
-  await context.reloadCurrentChat();
+  if (!switchedCharacter && !switchedChat) {
+    await context.reloadCurrentChat();
+  }
 
   await waitUntil(() => {
     const current = currentTarget(getContext());
@@ -871,6 +876,27 @@ async function waitForSettledIdle() {
   }
 }
 
+function currentOwnedStreamText(job) {
+  if (!jobControl.generating || !jobControl.baseline || jobControl.cancelRequested) return null;
+  const context = getContext();
+  const target = currentTarget(context);
+  if (target.avatar !== job.avatar || normalizeChatId(target.chatId) !== normalizeChatId(job.chatFile)) return null;
+  const region = ownedRegion(context, job);
+  if (!region) return null;
+  for (let offset = region.owned.length - 1; offset >= 0; offset -= 1) {
+    const message = region.owned[offset];
+    if (!message?.is_system && !message?.is_user) {
+      const mes = typeof message?.mes === "string" ? message.mes : "";
+      const reasoning = typeof message?.extra?.reasoning === "string" ? message.extra.reasoning.trim() : "";
+      const combined = reasoning && !/<think\b/i.test(mes)
+        ? `<think>\n${reasoning}\n</think>\n\n${mes}`.trim()
+        : mes;
+      return combined.trim() ? combined.slice(0, 100_000) : null;
+    }
+  }
+  return null;
+}
+
 async function reportRelay(path, body) {
   const result = await relayApi(path, body);
   if (result?.late) {
@@ -881,6 +907,7 @@ async function reportRelay(path, body) {
 
 async function executeJob(job) {
   let heartbeatTimer = null;
+  let lastSentStreamText = null;
   activeJobId = job.id;
   jobControl.id = job.id;
   jobControl.cancelRequested = false;
@@ -891,7 +918,14 @@ async function executeJob(job) {
   notify({ phase: generationJob ? "generating" : "configuring", activeJobId: job.id, lastError: null });
   const sendHeartbeat = async () => {
     try {
-      const status = await relayApi("/web-relay/heartbeat", identity({ activeJobId: job.id }));
+      const streamText = generationJob ? currentOwnedStreamText(job) : null;
+      const payload = streamText && streamText !== lastSentStreamText
+        ? identity({ activeJobId: job.id, streamText })
+        : identity({ activeJobId: job.id });
+      const status = await relayApi("/web-relay/heartbeat", payload);
+      if (streamText && streamText !== lastSentStreamText) {
+        lastSentStreamText = streamText;
+      }
       if (Array.isArray(status?.cancelJobIds) && status.cancelJobIds.includes(job.id)) requestCancel(job.id);
     } catch (error) {
       console.warn("[IM Bridge Relay] heartbeat during generation failed", error);
@@ -1039,11 +1073,16 @@ async function executeJob(job) {
 
 async function runWorker(signal) {
   notify({ phase: "connecting", lastError: null });
+  let announced = false;
   while (!signal.aborted && localStorage.getItem(ENABLED_KEY) === "true") {
     try {
-      const heartbeat = await relayApi("/web-relay/heartbeat", identity({ activeJobId }), signal);
-      notify({ phase: "online", lastSeenAt: heartbeat?.lastSeenAt ?? new Date().toISOString(), lastError: null });
+      if (!announced) {
+        const heartbeat = await relayApi("/web-relay/heartbeat", identity({ activeJobId }), signal);
+        notify({ phase: "online", lastSeenAt: heartbeat?.lastSeenAt ?? new Date().toISOString(), lastError: null });
+        announced = true;
+      }
       const result = await relayApi("/web-relay/poll", identity({ waitMs: POLL_WAIT_MS }), signal);
+      notify({ phase: "online", lastSeenAt: new Date().toISOString(), lastError: null });
       if (result?.job) {
         await executeJob(result.job);
         // A refresh job has acknowledged safely; let the browser reload before
@@ -1052,6 +1091,7 @@ async function runWorker(signal) {
       }
     } catch (error) {
       if (signal.aborted || abortError(error)) break;
+      announced = false;
       const message = error instanceof Error ? error.message : String(error);
       console.warn("[IM Bridge Relay] worker loop failed", error);
       notify({ phase: "error", lastError: message });

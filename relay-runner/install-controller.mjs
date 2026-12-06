@@ -25,8 +25,36 @@ function launchctl(args, allowFailure = false) {
   });
 }
 
+function isLoaded(serviceTarget) {
+  return new Promise((resolve) => {
+    execFile("/bin/launchctl", ["print", serviceTarget], { encoding: "utf8" }, (error) => {
+      resolve(!error);
+    });
+  });
+}
+
+async function waitForUnloaded(serviceTarget, timeoutMs = 5_000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (!(await isLoaded(serviceTarget))) return;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
 function xml(value) {
   return String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function resolveNodeExecutable() {
+  for (const candidate of ["/opt/homebrew/bin/node", "/usr/local/bin/node"]) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // Try next stable path.
+    }
+  }
+  return process.execPath;
 }
 
 async function main() {
@@ -34,18 +62,24 @@ async function main() {
   if (!fs.existsSync(controllerPath)) throw new Error(`控制器脚本不存在：${controllerPath}`);
   fs.mkdirSync(agentsDir, { recursive: true });
   fs.mkdirSync(logsDir, { recursive: true });
+  const nodeExec = resolveNodeExecutable();
   const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>${label}</string>
-  <key>ProgramArguments</key><array><string>${xml(process.execPath)}</string><string>${xml(controllerPath)}</string><string>${xml(configPath)}</string></array>
+  <key>ProgramArguments</key><array><string>${xml(nodeExec)}</string><string>${xml(controllerPath)}</string><string>${xml(configPath)}</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>${xml(path.join(logsDir, `${label}.log`))}</string>
   <key>StandardErrorPath</key><string>${xml(path.join(logsDir, `${label}.error.log`))}</string>
 </dict></plist>\n`;
   fs.writeFileSync(plistPath, plist, { mode: 0o600 });
-  await launchctl(["bootout", `gui/${process.getuid()}/${label}`], true);
+  const serviceTarget = `gui/${process.getuid()}/${label}`;
+  await launchctl(["bootout", serviceTarget], true);
+  await launchctl(["bootout", `gui/${process.getuid()}`, plistPath], true);
+  await waitForUnloaded(serviceTarget);
   await launchctl(["bootstrap", `gui/${process.getuid()}`, plistPath]);
   console.log(`已安装并启动 ${label}`);
 }

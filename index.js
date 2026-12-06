@@ -10,6 +10,14 @@ import {
 
 const PLUGIN_BASE = "/api/plugins/st-im-bridge";
 let csrfTokenCache = null;
+const activeDisposers = new Set();
+
+function runDisposers() {
+  for (const dispose of activeDisposers) {
+    try { dispose(); } catch { /* ignore */ }
+  }
+  activeDisposers.clear();
+}
 
 async function getCsrfToken() {
   if (csrfTokenCache) return csrfTokenCache;
@@ -88,7 +96,7 @@ function renderInstallHint(container) {
     el("pre", {}, [
       "1. 在 SillyTavern config.yaml 设置 enableServerPlugins: true",
       "2. 在 plugins/ 目录执行：",
-      "   git clone https://github.com/rinmashiro0529/SillyTavern-IM-Bridge.git st-im-bridge",
+      "   git clone https://github.com/lukakai/SillyTavern-IM-Bridge.git st-im-bridge",
       "   （仓库已包含 dist/，无需 npm install）",
       "3. 重启 SillyTavern",
     ].join("\n")),
@@ -189,13 +197,7 @@ function buildWebRelaySection() {
     }
   };
   const unsubscribe = subscribeWebRelay(render);
-  const observer = new MutationObserver(() => {
-    if (!wrap.isConnected) {
-      unsubscribe();
-      observer.disconnect();
-    }
-  });
-  observer.observe(document.body, { childList: true, subtree: true });
+  activeDisposers.add(unsubscribe);
 
   wrap.appendChild(el("h3", {}, "网页完整模式中继"));
   wrap.appendChild(el("div", { class: "imb-row" }, el("label", {}, "此浏览器"), status, toggle));
@@ -216,8 +218,15 @@ function buildBindSection(account, onMutate) {
   codeBox.appendChild(codeDisplay);
 
   let countdownTimer = null;
+  const clearCountdown = () => {
+    if (countdownTimer) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  };
+  activeDisposers.add(clearCountdown);
   function setCode(payload) {
-    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    clearCountdown();
     if (!payload) {
       codeDisplay.className = "imb-bind-empty";
       codeDisplay.textContent = "暂无活跃验证码";
@@ -311,7 +320,7 @@ function buildCompressTab(account, onMutate) {
   return root;
 }
 
-async function buildAdminTab(me) {
+async function buildAdminTab(me, onMutate) {
   const root = el("div", { class: "imb-section" });
   root.appendChild(el("h3", {}, "管理员视图：所有账号"));
   try {
@@ -329,6 +338,7 @@ async function buildAdminTab(me) {
             try {
               await api("POST", `/admin/accounts/${acc.handle}/bot/start`);
               showToast("success", `${acc.handle} 已启动`);
+              onMutate?.();
             } catch (e) { showToast("error", e.message); }
           },
         }, "启动"),
@@ -338,6 +348,7 @@ async function buildAdminTab(me) {
             try {
               await api("POST", `/admin/accounts/${acc.handle}/bot/stop`);
               showToast("success", `${acc.handle} 已停止`);
+              onMutate?.();
             } catch (e) { showToast("error", e.message); }
           },
         }, "停止"),
@@ -351,6 +362,7 @@ async function buildAdminTab(me) {
 }
 
 async function renderPanel(container) {
+  runDisposers();
   container.innerHTML = "";
   const ok = await probe();
   if (!ok) {
@@ -380,11 +392,12 @@ async function renderPanel(container) {
     { key: "compress", label: "压缩配置", build: () => buildCompressTab(myAccount, () => renderPanel(container)) },
   ];
   if (me.admin) {
-    tabs.push({ key: "admin", label: "管理员", build: () => buildAdminTab(me) });
+    tabs.push({ key: "admin", label: "管理员", build: () => buildAdminTab(me, () => renderPanel(container)) });
   }
 
   let activeKey = tabs[0].key;
   function activate(key) {
+    runDisposers();
     activeKey = key;
     for (const btn of tabBar.querySelectorAll("button")) {
       btn.classList.toggle("active", btn.dataset.tab === key);
