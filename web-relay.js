@@ -8,11 +8,12 @@ const ENABLED_KEY = "st-im-bridge.web-relay.enabled";
 const WORKER_KEY = "st-im-bridge.web-relay.worker-id";
 const SETTINGS_BACKUP_KEY = "st-im-bridge.global-settings.backup.v1";
 const PRESET_PANEL_ROOT_ID = "th-orb-prism-v2";
-const RELAY_VERSION = "1.4.3";
+const RELAY_VERSION = "1.4.4";
 // Advertised to the server: "cancel" = can stop an in-flight ST generation and settle the job.
 // "job-proof": records a job-bound proof of which chat messages this job produced (see finalizeProof).
 // "stream-preview": pushes live assistant text previews over active heartbeats while generating.
-const CAPABILITIES = ["cancel", "save-confirm", "job-proof", "stream-preview"];
+// "settings-sync": reports loaded ST settings revision so external browser edits auto-refresh before generating.
+const CAPABILITIES = ["cancel", "save-confirm", "job-proof", "stream-preview", "settings-sync"];
 // Written into `extra` of every message a job produced; the server only cleans up / adopts messages carrying the job id.
 const JOB_OWNER_KEY = "imBridgeJob";
 const POLL_WAIT_MS = 25_000;
@@ -29,6 +30,7 @@ let activeJobId = null;
 const pageInstanceId = createWorkerId();
 let reloadRequested = false;
 let presetPanelLayoutCache = null;
+let loadedSettingsRev = null;
 const listeners = new Set();
 
 const state = {
@@ -158,6 +160,61 @@ function bodyHash(chat) {
   return fnv1a32(chat.map(messageSignature).join("\n"));
 }
 
+// Must stay identical to computeSettingsRevision in st-decoders.ts on the server.
+function computeSettingsRevision(settingsObj) {
+  const s = settingsObj && typeof settingsObj === "object" ? settingsObj : {};
+  const oai = s.oai_settings ?? {};
+  const cm = s.extension_settings?.connectionManager ?? {};
+  const regex = s.extension_settings?.regex ?? null;
+  return fnv1a32(JSON.stringify([
+    s.main_api ?? "",
+    s.username ?? "",
+    s.power_user?.persona_description ?? s.persona_description ?? "",
+    cm.selectedProfile ?? "",
+    oai.chat_completion_source ?? "",
+    oai.custom_url ?? "",
+    oai.custom_model ?? "",
+    oai.openai_model ?? "",
+    oai.claude_model ?? "",
+    oai.google_model ?? "",
+    oai.openrouter_model ?? "",
+    oai.deepseek_model ?? "",
+    oai.preset_settings_openai ?? "",
+    oai.temp_openai ?? "",
+    oai.top_p_openai ?? "",
+    oai.openai_max_tokens ?? "",
+    oai.prompts ?? null,
+    oai.prompt_order ?? null,
+    s.world_info ?? null,
+    regex,
+  ]));
+}
+
+async function refreshLoadedSettingsRev(signal) {
+  try {
+    const token = await getCsrfToken(signal);
+    const response = await fetch("/api/settings/get", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "content-type": "application/json",
+        "x-csrf-token": token,
+      },
+      body: "{}",
+      signal,
+    });
+    if (!response.ok) return loadedSettingsRev;
+    const payload = await response.json();
+    const raw = payload?.settings;
+    if (!raw) return loadedSettingsRev;
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    loadedSettingsRev = computeSettingsRevision(parsed);
+  } catch {
+    // Non-fatal (e.g. simulated test harness without /api/settings/get).
+  }
+  return loadedSettingsRev;
+}
+
 class JobCancelled extends Error {
   constructor() {
     super("job cancelled");
@@ -208,6 +265,7 @@ function identity(extra = {}) {
     capabilities: CAPABILITIES,
     pageUrl: pageUrl(),
     pageInstanceId,
+    ...(loadedSettingsRev !== null ? { settingsRev: loadedSettingsRev } : {}),
     ...extra,
   };
 }
@@ -943,6 +1001,7 @@ async function executeJob(job) {
     }
     if (!generationJob) {
       const result = await executeSettingsJob(job);
+      await refreshLoadedSettingsRev();
       await relayApi(`/web-relay/jobs/${encodeURIComponent(job.id)}/complete`, {
         ...identity(),
         result,
@@ -1022,6 +1081,7 @@ async function executeJob(job) {
     // job's own messages; looking back for any non-empty assistant message would return a previous turn's reply.
     const proof = await finalizeProof(job);
     if (!proof) throw new Error("无法记录本次生成的归属证明，结果无法确认属于本次生成");
+    await refreshLoadedSettingsRev();
     await reportRelay(`/web-relay/jobs/${encodeURIComponent(job.id)}/complete`, {
       ...identity(),
       ...describeOwnedResult(getContext(), job),
@@ -1077,6 +1137,7 @@ async function runWorker(signal) {
   while (!signal.aborted && localStorage.getItem(ENABLED_KEY) === "true") {
     try {
       if (!announced) {
+        await refreshLoadedSettingsRev(signal);
         const heartbeat = await relayApi("/web-relay/heartbeat", identity({ activeJobId }), signal);
         notify({ phase: "online", lastSeenAt: heartbeat?.lastSeenAt ?? new Date().toISOString(), lastError: null });
         announced = true;
