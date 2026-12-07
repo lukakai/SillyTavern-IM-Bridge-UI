@@ -15,8 +15,8 @@ const AUTH_MAX_FAILURES = 10;
 const RESTART_BACKOFF_MS = [3_000, 6_000, 12_000, 20_000];
 const ACTION_ONLINE_WAIT_MS = 7_500;
 const IDLE_MEMORY_CHECK_INTERVAL_MS = 120_000;
-const MIN_RECYCLE_UPTIME_MS = 300_000;
-const DEFAULT_MAX_IDLE_MEMORY_MB = 1200;
+const MIN_RECYCLE_UPTIME_MS = 600_000;
+const DEFAULT_MAX_IDLE_MEMORY_MB = 1600;
 
 function logInfo(message) {
   console.log(`[${new Date().toISOString()}] [IM Bridge Relay Supervisor] ${message}`);
@@ -74,7 +74,45 @@ function readJson(req) {
   });
 }
 
-function readLinuxProcessTreeRssBytes(rootPid) {
+function readCgroupWorkingSetBytes() {
+  // cgroup v2 (Linux / Docker / Unraid 6.12+): exact formula used by `docker stats`
+  try {
+    if (fs.existsSync("/sys/fs/cgroup/memory.current")) {
+      const current = Number(fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim());
+      if (Number.isFinite(current) && current > 0) {
+        let inactiveFile = 0;
+        try {
+          const statRaw = fs.readFileSync("/sys/fs/cgroup/memory.stat", "utf8");
+          const match = statRaw.match(/^inactive_file\s+(\d+)$/m);
+          if (match) inactiveFile = Number(match[1]);
+        } catch {
+          // Optional stat file.
+        }
+        return Math.max(1, current - inactiveFile);
+      }
+    }
+    // cgroup v1 fallback
+    if (fs.existsSync("/sys/fs/cgroup/memory/memory.usage_in_bytes")) {
+      const current = Number(fs.readFileSync("/sys/fs/cgroup/memory/memory.usage_in_bytes", "utf8").trim());
+      if (Number.isFinite(current) && current > 0) {
+        let totalInactiveFile = 0;
+        try {
+          const statRaw = fs.readFileSync("/sys/fs/cgroup/memory/memory.stat", "utf8");
+          const match = statRaw.match(/^total_inactive_file\s+(\d+)$/m);
+          if (match) totalInactiveFile = Number(match[1]);
+        } catch {
+          // Optional stat file.
+        }
+        return Math.max(1, current - totalInactiveFile);
+      }
+    }
+  } catch {
+    // Fall back to /proc scan.
+  }
+  return null;
+}
+
+function readLinuxProcessTreePrivateBytes(rootPid) {
   if (!Number.isInteger(rootPid) || rootPid <= 0) return null;
   let entries;
   try {
@@ -83,7 +121,7 @@ function readLinuxProcessTreeRssBytes(rootPid) {
     return null;
   }
   const childrenByPpid = new Map();
-  const rssKbByPid = new Map();
+  const privateKbByPid = new Map();
 
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
@@ -104,16 +142,20 @@ function readLinuxProcessTreeRssBytes(rootPid) {
         }
       }
       const statusRaw = fs.readFileSync(`/proc/${pid}/status`, "utf8");
-      const match = statusRaw.match(/^VmRSS:\s+(\d+)\s+kB$/m);
-      if (match) {
-        rssKbByPid.set(pid, Number(match[1]));
+      // Prefer RssAnon + VmSwap/RssShmem without counting shared Chromium .so binary text pages N times
+      const anonMatch = statusRaw.match(/^RssAnon:\s+(\d+)\s+kB$/m);
+      const rssMatch = statusRaw.match(/^VmRSS:\s+(\d+)\s+kB$/m);
+      if (anonMatch) {
+        privateKbByPid.set(pid, Number(anonMatch[1]));
+      } else if (rssMatch) {
+        privateKbByPid.set(pid, Number(rssMatch[1]));
       }
     } catch {
       // Process may have exited mid-scan.
     }
   }
 
-  if (!rssKbByPid.has(rootPid) && !childrenByPpid.has(rootPid)) return null;
+  if (!privateKbByPid.has(rootPid) && !childrenByPpid.has(rootPid)) return null;
   let totalKb = 0;
   const visited = new Set();
   const stack = [rootPid];
@@ -121,7 +163,7 @@ function readLinuxProcessTreeRssBytes(rootPid) {
     const current = stack.pop();
     if (visited.has(current)) continue;
     visited.add(current);
-    totalKb += rssKbByPid.get(current) ?? 0;
+    totalKb += privateKbByPid.get(current) ?? 0;
     for (const childPid of childrenByPpid.get(current) ?? []) {
       if (!visited.has(childPid)) stack.push(childPid);
     }
@@ -175,7 +217,9 @@ function readPosixPsTreeRssBytes(rootPid) {
 
 function readProcessTreeRssBytes(rootPid) {
   if (process.platform === "linux") {
-    const linuxBytes = readLinuxProcessTreeRssBytes(rootPid);
+    const cgroupBytes = readCgroupWorkingSetBytes();
+    if (cgroupBytes !== null) return cgroupBytes;
+    const linuxBytes = readLinuxProcessTreePrivateBytes(rootPid);
     if (linuxBytes !== null) return linuxBytes;
   }
   return readPosixPsTreeRssBytes(rootPid);
