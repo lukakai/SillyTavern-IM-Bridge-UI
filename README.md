@@ -101,6 +101,13 @@ node install-controller.mjs config.json
 /relay restart
 ```
 
+### Unraid / Linux Docker 同机无头运行（推荐）
+
+如果 SillyTavern 运行在 Unraid / Linux Docker 上，推荐将无头 Chromium 与 `supervisor.mjs` 作为同网桥伴生容器 `sillytavern-relay` 部署（直连 `http://sillytavern:8000/`，避免跨网段 VPN / NAT 抖动，且不依赖桌面端常开）：
+
+- 构建目录：`relay-runner/Dockerfile`（复用 `ghcr.io/sillytavern/sillytavern:latest` 基础镜像并安装 Alpine `chromium`）。
+- 守护入口：`node /opt/st-im-bridge-relay/supervisor.mjs`，内置进程自愈并兼容 `/v1/status` 与 `/v1/relay`（`start` / `stop` / `restart` / `refresh`），在 `sillytavern` 容器侧设置 `RELAY_SUPERVISOR_URL=http://sillytavern-relay:38712` 即可在 Telegram 直接使用 `/relay` 全部命令。
+
 ## 探测与降级
 
 展开「IM Bridge」抽屉时，扩展会先 `GET /api/plugins/st-im-bridge/probe`：
