@@ -78,6 +78,8 @@ function loadConfig() {
   const envHeadless = parseOptionalBool(process.env.ST_HEADLESS);
   const envIgnoreHttps = parseOptionalBool(process.env.ST_IGNORE_HTTPS_ERRORS);
   const envNoSandbox = parseOptionalBool(process.env.ST_CHROME_NO_SANDBOX);
+  const envDisableImages = parseOptionalBool(process.env.ST_DISABLE_IMAGES);
+  const headless = envHeadless ?? (parsed.headless !== false);
   return {
     ...parsed,
     url: url.href,
@@ -85,7 +87,8 @@ function loadConfig() {
     chromeExecutable: process.env.ST_CHROME_EXECUTABLE || parsed.chromeExecutable || "",
     profileDir: process.env.ST_PROFILE_DIR || parsed.profileDir || "",
     logDir: process.env.ST_RELAY_LOG_DIR || parsed.logDir || "",
-    headless: envHeadless ?? (parsed.headless !== false),
+    headless,
+    disableImages: envDisableImages ?? (typeof parsed.disableImages === "boolean" ? parsed.disableImages : headless),
     ignoreHTTPSErrors: envIgnoreHttps ?? (parsed.ignoreHTTPSErrors === true),
     noSandbox: envNoSandbox ?? (parsed.noSandbox === true || process.platform === "linux"),
     configPath,
@@ -275,7 +278,14 @@ async function main() {
     );
   }
   if (headless) {
-    chromeArgs.push("--animation-duration-scale=0");
+    chromeArgs.push(
+      "--animation-duration-scale=0",
+      "--renderer-process-limit=2",
+      "--js-flags=--max-old-space-size=768",
+    );
+    if (config.disableImages) {
+      chromeArgs.push("--blink-settings=imagesEnabled=false");
+    }
   }
 
   let stopping = false;

@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import process from "node:process";
@@ -13,6 +14,9 @@ const AUTH_WINDOW_MS = 60_000;
 const AUTH_MAX_FAILURES = 10;
 const RESTART_BACKOFF_MS = [3_000, 6_000, 12_000, 20_000];
 const ACTION_ONLINE_WAIT_MS = 7_500;
+const IDLE_MEMORY_CHECK_INTERVAL_MS = 120_000;
+const MIN_RECYCLE_UPTIME_MS = 300_000;
+const DEFAULT_MAX_IDLE_MEMORY_MB = 1200;
 
 function logInfo(message) {
   console.log(`[${new Date().toISOString()}] [IM Bridge Relay Supervisor] ${message}`);
@@ -20,6 +24,10 @@ function logInfo(message) {
 
 function logError(message) {
   console.error(`[${new Date().toISOString()}] [IM Bridge Relay Supervisor] ${message}`);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function isPrivateOrLocalAddress(rawAddress) {
@@ -66,6 +74,142 @@ function readJson(req) {
   });
 }
 
+function readLinuxProcessTreeRssBytes(rootPid) {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return null;
+  let entries;
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return null;
+  }
+  const childrenByPpid = new Map();
+  const rssKbByPid = new Map();
+
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    try {
+      const statRaw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = statRaw.lastIndexOf(")");
+      if (closeParen > 0) {
+        const rest = statRaw.slice(closeParen + 2).trim().split(/\s+/);
+        const ppid = Number(rest[1]);
+        if (Number.isInteger(ppid) && ppid > 0) {
+          let list = childrenByPpid.get(ppid);
+          if (!list) {
+            list = [];
+            childrenByPpid.set(ppid, list);
+          }
+          list.push(pid);
+        }
+      }
+      const statusRaw = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+      const match = statusRaw.match(/^VmRSS:\s+(\d+)\s+kB$/m);
+      if (match) {
+        rssKbByPid.set(pid, Number(match[1]));
+      }
+    } catch {
+      // Process may have exited mid-scan.
+    }
+  }
+
+  if (!rssKbByPid.has(rootPid) && !childrenByPpid.has(rootPid)) return null;
+  let totalKb = 0;
+  const visited = new Set();
+  const stack = [rootPid];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (visited.has(current)) continue;
+    visited.add(current);
+    totalKb += rssKbByPid.get(current) ?? 0;
+    for (const childPid of childrenByPpid.get(current) ?? []) {
+      if (!visited.has(childPid)) stack.push(childPid);
+    }
+  }
+  return totalKb > 0 ? totalKb * 1024 : null;
+}
+
+function readPosixPsTreeRssBytes(rootPid) {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return null;
+  try {
+    const out = execFileSync("/bin/ps", ["-axo", "pid=,ppid=,rss="], {
+      encoding: "utf8",
+      timeout: 3_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const childrenByPpid = new Map();
+    const rssKbByPid = new Map();
+    for (const line of out.split("\n")) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 3) continue;
+      const pid = Number(parts[0]);
+      const ppid = Number(parts[1]);
+      const rssKb = Number(parts[2]);
+      if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isFinite(rssKb)) continue;
+      rssKbByPid.set(pid, rssKb);
+      let list = childrenByPpid.get(ppid);
+      if (!list) {
+        list = [];
+        childrenByPpid.set(ppid, list);
+      }
+      list.push(pid);
+    }
+    if (!rssKbByPid.has(rootPid)) return null;
+    let totalKb = 0;
+    const visited = new Set();
+    const stack = [rootPid];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      if (visited.has(current)) continue;
+      visited.add(current);
+      totalKb += rssKbByPid.get(current) ?? 0;
+      for (const childPid of childrenByPpid.get(current) ?? []) {
+        if (!visited.has(childPid)) stack.push(childPid);
+      }
+    }
+    return totalKb > 0 ? totalKb * 1024 : null;
+  } catch {
+    return null;
+  }
+}
+
+function readProcessTreeRssBytes(rootPid) {
+  if (process.platform === "linux") {
+    const linuxBytes = readLinuxProcessTreeRssBytes(rootPid);
+    if (linuxBytes !== null) return linuxBytes;
+  }
+  return readPosixPsTreeRssBytes(rootPid);
+}
+
+function resolveRelayProbeTarget() {
+  let rawUrl = String(process.env.ST_RELAY_URL ?? "").trim();
+  let username = String(process.env.ST_BASIC_AUTH_USERNAME ?? "").trim();
+  const password = String(process.env.ST_BASIC_AUTH_PASSWORD ?? "");
+
+  if (!rawUrl) {
+    const configPath = process.argv[2] || process.env.ST_RELAY_CONFIG || path.join(scriptDir, "config.json");
+    try {
+      if (fs.existsSync(configPath)) {
+        const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        rawUrl = String(parsed.url ?? "").trim();
+        if (!username) username = String(parsed.basicAuthUsername ?? "").trim();
+      }
+    } catch {
+      // Ignore malformed optional config here; runner.mjs reports it explicitly.
+    }
+  }
+  if (!rawUrl) return null;
+  try {
+    const statusUrl = new URL("/api/plugins/st-im-bridge/web-relay/status", rawUrl).href;
+    const authHeader = username
+      ? `Basic ${Buffer.from(`${username}:${password}`, "utf8").toString("base64")}`
+      : null;
+    return { statusUrl, authHeader };
+  } catch {
+    return null;
+  }
+}
+
 function loadSupervisorConfig() {
   const host = String(process.env.ST_SUPERVISOR_HOST ?? "0.0.0.0").trim() || "0.0.0.0";
   const port = Number(process.env.ST_SUPERVISOR_PORT ?? 38712);
@@ -80,12 +224,21 @@ function loadSupervisorConfig() {
   const allowPublic = ["1", "true", "yes", "on"].includes(
     String(process.env.ST_SUPERVISOR_ALLOW_PUBLIC ?? "").trim().toLowerCase(),
   );
-  return { host, port, token, label, allowPublic };
+  const rawMaxMb = process.env.ST_MAX_IDLE_MEMORY_MB;
+  const parsedMaxMb = rawMaxMb !== undefined && String(rawMaxMb).trim() !== ""
+    ? Number(rawMaxMb)
+    : DEFAULT_MAX_IDLE_MEMORY_MB;
+  const maxIdleMemoryBytes = Number.isFinite(parsedMaxMb) && parsedMaxMb > 0
+    ? Math.max(256, Math.floor(parsedMaxMb)) * 1024 * 1024
+    : 0;
+  return { host, port, token, label, allowPublic, maxIdleMemoryBytes };
 }
 
 class RunnerProcessManager {
-  constructor(label) {
+  constructor(label, options = {}) {
     this.label = label;
+    this.maxIdleMemoryBytes = options.maxIdleMemoryBytes ?? 0;
+    this.probeTarget = resolveRelayProbeTarget();
     this.desiredRunning = true;
     this.shuttingDown = false;
     this.child = null;
@@ -93,6 +246,8 @@ class RunnerProcessManager {
     this.startedAt = 0;
     this.restartAttempt = 0;
     this.restartTimer = null;
+    this.memoryMonitorTimer = null;
+    this.memoryChecking = false;
     this.lastExitMessage = null;
     this.onlineWaiters = new Set();
     this.actionChain = Promise.resolve();
@@ -100,16 +255,84 @@ class RunnerProcessManager {
 
   getStatus() {
     const running = Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+    const pid = running ? (this.child.pid ?? null) : null;
+    const memoryBytes = pid ? readProcessTreeRssBytes(pid) : null;
+    const uptimeSeconds = running && this.startedAt > 0
+      ? Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000))
+      : null;
     return {
       reachable: true,
       loaded: this.desiredRunning,
       state: running ? "running" : "stopped",
       label: this.label,
-      pid: running ? (this.child.pid ?? null) : null,
+      pid,
+      memoryBytes,
+      uptimeSeconds,
       message: running
         ? (this.childOnline ? null : "正在连接酒馆页面")
         : (this.desiredRunning ? (this.lastExitMessage ?? "等待自动重连") : "已手动停止"),
     };
+  }
+
+  async isRelayCompletelyIdle() {
+    if (!this.probeTarget) return false;
+    try {
+      const headers = this.probeTarget.authHeader
+        ? { authorization: this.probeTarget.authHeader }
+        : {};
+      const res = await fetch(this.probeTarget.statusUrl, {
+        headers,
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) return false;
+      const status = await res.json();
+      return (
+        status?.online === true
+        && Number(status?.pendingJobs ?? 0) === 0
+        && Number(status?.activeJobs ?? 0) === 0
+        && Number(status?.cancellingJobs ?? 0) === 0
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  startMemoryMonitor() {
+    if (this.memoryMonitorTimer || this.maxIdleMemoryBytes <= 0) return;
+    this.memoryMonitorTimer = setInterval(async () => {
+      if (this.shuttingDown || this.memoryChecking || !this.desiredRunning || !this.child || !this.childOnline) {
+        return;
+      }
+      if (Date.now() - this.startedAt < MIN_RECYCLE_UPTIME_MS) return;
+      const pid = this.child.pid;
+      if (!pid) return;
+
+      this.memoryChecking = true;
+      try {
+        const rssBytes = readProcessTreeRssBytes(pid);
+        if (!rssBytes || rssBytes < this.maxIdleMemoryBytes) return;
+
+        // Require two consecutive idle probes 4 seconds apart so we never race a newly arriving job.
+        if (!(await this.isRelayCompletelyIdle())) return;
+        await sleep(4_000);
+        if (this.shuttingDown || !this.desiredRunning || !this.child || this.child.pid !== pid || !this.childOnline) {
+          return;
+        }
+        if (!(await this.isRelayCompletelyIdle())) return;
+
+        const currentMb = Math.round(rssBytes / (1024 * 1024));
+        const limitMb = Math.round(this.maxIdleMemoryBytes / (1024 * 1024));
+        logInfo(`空闲内存自愈触发：当前进程树占用 ${currentMb} MB >= 阈值 ${limitMb} MB，正在静默重载无头浏览器释放内存…`);
+        const after = await this.execute("restart");
+        const afterMb = after.memoryBytes ? Math.round(after.memoryBytes / (1024 * 1024)) : null;
+        logInfo(`空闲内存自愈完成${afterMb !== null ? `：当前内存已降至 ${afterMb} MB` : ""}`);
+      } catch (error) {
+        logError(`空闲内存自愈检查异常: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        this.memoryChecking = false;
+      }
+    }, IDLE_MEMORY_CHECK_INTERVAL_MS);
+    this.memoryMonitorTimer.unref?.();
   }
 
   notifyOnlineWaiters() {
@@ -259,14 +482,21 @@ class RunnerProcessManager {
   async shutdown() {
     this.shuttingDown = true;
     this.desiredRunning = false;
+    if (this.memoryMonitorTimer) {
+      clearInterval(this.memoryMonitorTimer);
+      this.memoryMonitorTimer = null;
+    }
     await this.stopChild();
   }
 }
 
 async function main() {
   const config = loadSupervisorConfig();
-  const manager = new RunnerProcessManager(config.label);
+  const manager = new RunnerProcessManager(config.label, {
+    maxIdleMemoryBytes: config.maxIdleMemoryBytes,
+  });
   manager.spawnRunner();
+  manager.startMemoryMonitor();
 
   let server = null;
   if (config.token) {

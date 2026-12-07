@@ -8,7 +8,7 @@ const ENABLED_KEY = "st-im-bridge.web-relay.enabled";
 const WORKER_KEY = "st-im-bridge.web-relay.worker-id";
 const SETTINGS_BACKUP_KEY = "st-im-bridge.global-settings.backup.v1";
 const PRESET_PANEL_ROOT_ID = "th-orb-prism-v2";
-const RELAY_VERSION = "1.4.5";
+const RELAY_VERSION = "1.4.6";
 // Advertised to the server: "cancel" = can stop an in-flight ST generation and settle the job.
 // "job-proof": records a job-bound proof of which chat messages this job produced (see finalizeProof).
 // "stream-preview": pushes live assistant text previews over active heartbeats while generating.
@@ -464,11 +464,98 @@ function presetPanelZone(card) {
   return "预设选项";
 }
 
+function extractDividerBannerTitle(name) {
+  const match = String(name ?? "").match(/^\s*[-—–━═─=~*＿]{2,}\s*(.+?)\s*[-—–━═─=~*＿]{2,}\s*$/);
+  const title = match?.[1]?.trim() ?? "";
+  return title || null;
+}
+
+function isProtectedCorePromptName(name) {
+  const text = String(name ?? "").trim();
+  return /(?:不要关|别关|勿关|禁止关闭)/.test(text) || /^\/?char$/i.test(text);
+}
+
+function decorateDividerGroupTitle(title, entryNames) {
+  if (/^[\p{Extended_Pictographic}]/u.test(title)) return title;
+  const iconByKeyword = [
+    [/角色/, "😸"],
+    [/涩涩|色色|nsfw/i, "❤️"],
+    [/文风|写作|字数/, "📝"],
+    [/额外|扩展|进阶/, "⚙️"],
+    [/格式|标签|输出/, "📏"],
+  ];
+  for (const [pattern, icon] of iconByKeyword) {
+    if (pattern.test(title)) return `${icon} ${title}`;
+  }
+  for (const entryName of entryNames) {
+    const leadingEmoji = String(entryName ?? "").trim().match(/^([\p{Extended_Pictographic}])/u);
+    if (leadingEmoji) return `${leadingEmoji[1]} ${title}`;
+  }
+  return title;
+}
+
+function buildDividerPromptLayout(rawPrompts) {
+  const hasNonEmptyDivider = rawPrompts.some(
+    prompt => !prompt.empty && prompt.marker !== true && extractDividerBannerTitle(prompt.name) !== null,
+  );
+  if (!hasNonEmptyDivider) return [];
+
+  const featureGroups = [];
+  const introIds = [];
+  const protectedIds = [];
+  let currentGroup = null;
+
+  for (const prompt of rawPrompts) {
+    if (prompt.marker === true || prompt.empty) continue;
+    const bannerTitle = extractDividerBannerTitle(prompt.name);
+    if (bannerTitle) {
+      currentGroup = { rawTitle: bannerTitle, identifiers: [], entryNames: [] };
+      featureGroups.push(currentGroup);
+      continue;
+    }
+    if (!prompt.toggleable) continue;
+    if (isProtectedCorePromptName(prompt.name)) {
+      protectedIds.push(prompt.identifier);
+      continue;
+    }
+    if (currentGroup) {
+      currentGroup.identifiers.push(prompt.identifier);
+      currentGroup.entryNames.push(prompt.name);
+    } else {
+      introIds.push(prompt.identifier);
+    }
+  }
+
+  const sections = [];
+  const populatedFeatureGroups = featureGroups
+    .filter(group => group.identifiers.length > 0)
+    .map(group => ({
+      name: decorateDividerGroupTitle(group.rawTitle, group.entryNames),
+      identifiers: group.identifiers,
+    }));
+  if (populatedFeatureGroups.length > 0) {
+    sections.push({ name: "常用模块", groups: populatedFeatureGroups });
+  }
+
+  const baseGroups = [];
+  if (introIds.length > 0) {
+    baseGroups.push({ name: "🧩 基础设定", identifiers: introIds });
+  }
+  if (protectedIds.length > 0) {
+    baseGroups.push({ name: "🔒 核心底层（勿关）", identifiers: protectedIds });
+  }
+  if (baseGroups.length > 0) {
+    sections.push({ name: "基础与底层", groups: baseGroups });
+  }
+
+  return sections;
+}
+
 async function readPresetPanelExtras(prompts, currentPreset) {
   const root = presetPanelRoot();
   if (!root || presetPanelProfiles(root).length === 0) {
     presetPanelLayoutCache = null;
-    return { presetProfiles: [], promptLayout: [] };
+    return { presetProfiles: [], promptLayout: buildDividerPromptLayout(prompts) };
   }
   const identifiersKey = prompts.map(prompt => prompt.identifier).join("\n");
   if (presetPanelLayoutCache
@@ -590,11 +677,12 @@ async function settingsSnapshot() {
     const enabled = states.get(identifier);
     if (!prompt || !name || typeof enabled !== "boolean") return [];
     const empty = !String(prompt.content ?? "").trim();
+    const isDividerBanner = !empty && extractDividerBannerTitle(name) !== null;
     return [{
       identifier,
       name,
       enabled,
-      toggleable: prompt.marker !== true && !empty,
+      toggleable: prompt.marker !== true && !empty && !isDividerBanner,
       empty,
     }];
   });
