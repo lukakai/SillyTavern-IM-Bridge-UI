@@ -8,7 +8,7 @@ import { chromium } from "playwright-core";
 
 const RELAY_STORAGE_KEY = "st-im-bridge.web-relay.enabled";
 const DEFAULT_KEYCHAIN_SERVICE = "SillyTavern IM Bridge Basic Auth";
-const WATCHDOG_INTERVAL_MS = 30_000;
+const WATCHDOG_INTERVAL_MS = 45_000;
 const STARTUP_RETRY_DELAYS_MS = [4_000, 8_000, 15_000, 25_000];
 const ERROR_DEDUPE_WINDOW_MS = 300_000;
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
@@ -308,16 +308,16 @@ async function main() {
           }
           consecutiveOffline += 1;
           logError(`健康检查发现中继离线（第 ${consecutiveOffline} 次，HTTP ${probe.status}）`);
-          if (consecutiveOffline === 2 || consecutiveOffline === 3) {
-            logInfo(`尝试自动重新加载酒馆页面以恢复中继连接（第 ${consecutiveOffline - 1} 次重载）`);
+          if (consecutiveOffline === 3 || consecutiveOffline === 4) {
+            logInfo(`尝试自动重新加载酒馆页面以恢复中继连接（第 ${consecutiveOffline - 2} 次重载）`);
             await gotoAndWaitRelay(page, config.url, 60_000);
             consecutiveOffline = 0;
             logInfo("页面重载成功，网页中继已恢复在线");
-          } else if (consecutiveOffline >= 4) {
+          } else if (consecutiveOffline >= 5) {
             reject(new Error("网页中继连续健康检查离线，退出进程交由 launchd 重启"));
           }
         } catch (error) {
-          if (!stopping && consecutiveOffline >= 4) {
+          if (!stopping && consecutiveOffline >= 5) {
             reject(new Error(`网页中继自愈失败：${error instanceof Error ? error.message : String(error)}`));
           }
         } finally {

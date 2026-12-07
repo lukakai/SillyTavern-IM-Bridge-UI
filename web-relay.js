@@ -8,7 +8,7 @@ const ENABLED_KEY = "st-im-bridge.web-relay.enabled";
 const WORKER_KEY = "st-im-bridge.web-relay.worker-id";
 const SETTINGS_BACKUP_KEY = "st-im-bridge.global-settings.backup.v1";
 const PRESET_PANEL_ROOT_ID = "th-orb-prism-v2";
-const RELAY_VERSION = "1.4.4";
+const RELAY_VERSION = "1.4.5";
 // Advertised to the server: "cancel" = can stop an in-flight ST generation and settle the job.
 // "job-proof": records a job-bound proof of which chat messages this job produced (see finalizeProof).
 // "stream-preview": pushes live assistant text previews over active heartbeats while generating.
@@ -17,6 +17,8 @@ const CAPABILITIES = ["cancel", "save-confirm", "job-proof", "stream-preview", "
 // Written into `extra` of every message a job produced; the server only cleans up / adopts messages carrying the job id.
 const JOB_OWNER_KEY = "imBridgeJob";
 const POLL_WAIT_MS = 25_000;
+const POLL_FETCH_TIMEOUT_MS = 38_000;
+const IDLE_HEARTBEAT_MS = 30_000;
 const RETRY_DELAY_MS = 3_000;
 const GENERATION_IDLE_WAIT_MS = 300_000;
 // While a job is active the server pushes stop requests through the heartbeat response, so keep it short.
@@ -82,6 +84,86 @@ function notify(patch = {}) {
 
 function abortError(error) {
   return error?.name === "AbortError" || /abort/i.test(String(error?.message ?? ""));
+}
+
+function withTimeoutSignal(parentSignal, timeoutMs) {
+  if (!timeoutMs || typeof AbortController === "undefined") {
+    return { signal: parentSignal, didTimeout: () => false, cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`request timeout after ${timeoutMs}ms`));
+  }, timeoutMs);
+  timer.unref?.();
+  const onParentAbort = () => controller.abort(parentSignal.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort(parentSignal.reason);
+    else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+async function ensureApiConnected() {
+  let context = getContext();
+  if (context.onlineStatus !== "no_connection") return;
+
+  // 1. Right after a page reload or /sync refresh, ST's own auto_connect may still be fetching /v1/models.
+  const initialDeadline = Date.now() + 6_000;
+  while (Date.now() < initialDeadline) {
+    checkCancel();
+    await delay(300);
+    context = getContext();
+    if (context.onlineStatus !== "no_connection") return;
+  }
+
+  // 2. Click ST's native Connect button for the active API (e.g. #api_button_openai).
+  const mainApi = String(context.mainApi ?? "openai").trim();
+  const connectBtn = (mainApi === "openai" ? document.querySelector("#api_button_openai") : null)
+    ?? document.querySelector(`#api_button_${mainApi}`)
+    ?? Array.from(document.querySelectorAll?.("[id^='api_button_']") ?? []).find((el) => {
+      try {
+        const style = getComputedStyle(el);
+        return style.display !== "none" && style.visibility !== "hidden";
+      } catch {
+        return false;
+      }
+    });
+  if (connectBtn && typeof connectBtn.click === "function") {
+    connectBtn.click();
+    const connectDeadline = Date.now() + 18_000;
+    while (Date.now() < connectDeadline) {
+      checkCancel();
+      await delay(400);
+      context = getContext();
+      if (context.onlineStatus !== "no_connection") return;
+    }
+  }
+
+  // 3. Fallback: re-apply the currently selected Connection Manager profile if available.
+  try {
+    if (SlashCommandParser?.commands?.profile) {
+      const currentProfile = String(await runSlashCommand("profile") ?? "").trim();
+      if (currentProfile && currentProfile !== "<None>") {
+        await runSlashCommand("profile", { await: "true", timeout: "15000" }, currentProfile);
+        if (getContext().onlineStatus !== "no_connection") return;
+      }
+    }
+  } catch {
+    // Fall through to final check.
+  }
+
+  if (getContext().onlineStatus === "no_connection") {
+    throw new Error("酒馆网页的模型 API 当前未连接（自动重连未成功，请用 /api 切换连接配置或检查上游模型接口）");
+  }
 }
 
 function delay(ms, signal) {
@@ -773,7 +855,8 @@ async function ensureTarget(job) {
 
   context = getContext();
   checkCancel();
-  if (context.onlineStatus === "no_connection") throw new Error("酒馆网页的模型 API 当前未连接");
+  await ensureApiConnected();
+  context = getContext();
   // The chat this job starts from (page memory was just reloaded from ST's file). The server compares this with
   // its own pre-job backup, so a job that started from a different state can never be cleaned up or adopted.
   jobControl.baseline = {
@@ -1134,30 +1217,64 @@ async function executeJob(job) {
 async function runWorker(signal) {
   notify({ phase: "connecting", lastError: null });
   let announced = false;
-  while (!signal.aborted && localStorage.getItem(ENABLED_KEY) === "true") {
-    try {
-      if (!announced) {
-        await refreshLoadedSettingsRev(signal);
-        const heartbeat = await relayApi("/web-relay/heartbeat", identity({ activeJobId }), signal);
-        notify({ phase: "online", lastSeenAt: heartbeat?.lastSeenAt ?? new Date().toISOString(), lastError: null });
-        announced = true;
+  const idleHeartbeatTimer = setInterval(() => {
+    if (signal.aborted || activeJobId || localStorage.getItem(ENABLED_KEY) !== "true") return;
+    const hbGuard = withTimeoutSignal(signal, 10_000);
+    relayApi("/web-relay/heartbeat", identity({ activeJobId: null }), hbGuard.signal)
+      .then((hb) => {
+        notify({ phase: "online", lastSeenAt: hb?.lastSeenAt ?? new Date().toISOString(), lastError: null });
+      })
+      .catch(() => {})
+      .finally(() => hbGuard.cleanup());
+  }, IDLE_HEARTBEAT_MS);
+  idleHeartbeatTimer.unref?.();
+
+  try {
+    while (!signal.aborted && localStorage.getItem(ENABLED_KEY) === "true") {
+      try {
+        if (!announced) {
+          await refreshLoadedSettingsRev(signal);
+          const hbGuard = withTimeoutSignal(signal, 12_000);
+          let heartbeat;
+          try {
+            heartbeat = await relayApi("/web-relay/heartbeat", identity({ activeJobId }), hbGuard.signal);
+          } finally {
+            hbGuard.cleanup();
+          }
+          notify({ phase: "online", lastSeenAt: heartbeat?.lastSeenAt ?? new Date().toISOString(), lastError: null });
+          announced = true;
+        }
+        const pollGuard = withTimeoutSignal(signal, POLL_FETCH_TIMEOUT_MS);
+        let result;
+        try {
+          result = await relayApi("/web-relay/poll", identity({ waitMs: POLL_WAIT_MS }), pollGuard.signal);
+        } catch (pollError) {
+          if (pollGuard.didTimeout() && !signal.aborted) {
+            announced = false;
+            continue;
+          }
+          throw pollError;
+        } finally {
+          pollGuard.cleanup();
+        }
+        notify({ phase: "online", lastSeenAt: new Date().toISOString(), lastError: null });
+        if (result?.job) {
+          await executeJob(result.job);
+          // A refresh job has acknowledged safely; let the browser reload before
+          // this document can claim another generation job.
+          if (reloadRequested) return;
+        }
+      } catch (error) {
+        if (signal.aborted || abortError(error)) break;
+        announced = false;
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn("[IM Bridge Relay] worker loop failed", error);
+        notify({ phase: "error", lastError: message });
+        await delay(RETRY_DELAY_MS, signal).catch(() => {});
       }
-      const result = await relayApi("/web-relay/poll", identity({ waitMs: POLL_WAIT_MS }), signal);
-      notify({ phase: "online", lastSeenAt: new Date().toISOString(), lastError: null });
-      if (result?.job) {
-        await executeJob(result.job);
-        // A refresh job has acknowledged safely; let the browser reload before
-        // this document can claim another generation job.
-        if (reloadRequested) return;
-      }
-    } catch (error) {
-      if (signal.aborted || abortError(error)) break;
-      announced = false;
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn("[IM Bridge Relay] worker loop failed", error);
-      notify({ phase: "error", lastError: message });
-      await delay(RETRY_DELAY_MS, signal).catch(() => {});
     }
+  } finally {
+    clearInterval(idleHeartbeatTimer);
   }
 }
 
