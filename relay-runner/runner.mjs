@@ -22,8 +22,13 @@ function logError(message) {
   console.error(`[${new Date().toISOString()}] [IM Bridge Relay] ${message}`);
 }
 
-function rotateLogsIfNeeded() {
-  const logsDir = path.join(os.homedir(), "Library", "Logs", "SillyTavern-IM-Bridge-Relay");
+function rotateLogsIfNeeded(customLogDir = null) {
+  const logsDir = customLogDir
+    ? expandHome(customLogDir)
+    : process.platform === "darwin"
+      ? path.join(os.homedir(), "Library", "Logs", "SillyTavern-IM-Bridge-Relay")
+      : null;
+  if (!logsDir) return;
   for (const fileName of ["relay.log", "relay.error.log"]) {
     const filePath = path.join(logsDir, fileName);
     try {
@@ -45,18 +50,73 @@ function expandHome(value) {
   return path.resolve(text);
 }
 
+function parseOptionalBool(value) {
+  if (typeof value === "boolean") return value;
+  const normalized = String(value ?? "").trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (["1", "true", "yes", "on"].includes(normalized)) return true;
+  if (["0", "false", "no", "off"].includes(normalized)) return false;
+  return undefined;
+}
+
 function loadConfig() {
   const requested = process.argv[2] || process.env.ST_RELAY_CONFIG || path.join(scriptDir, "config.json");
   const configPath = expandHome(requested);
-  let parsed;
-  try {
-    parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
-  } catch (error) {
-    throw new Error(`无法读取中继配置 ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
+  let parsed = {};
+  if (fs.existsSync(configPath)) {
+    try {
+      parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    } catch (error) {
+      throw new Error(`无法读取中继配置 ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  } else if (!process.env.ST_RELAY_URL) {
+    throw new Error(`无法读取中继配置 ${configPath}: 文件不存在且未设置 ST_RELAY_URL`);
   }
-  const url = new URL(String(parsed.url ?? ""));
+  const rawUrl = process.env.ST_RELAY_URL || parsed.url || "";
+  const url = new URL(String(rawUrl));
   if (!new Set(["http:", "https:"]).has(url.protocol)) throw new Error("url 必须使用 http 或 https");
-  return { ...parsed, url: url.href, configPath };
+  const envHeadless = parseOptionalBool(process.env.ST_HEADLESS);
+  const envIgnoreHttps = parseOptionalBool(process.env.ST_IGNORE_HTTPS_ERRORS);
+  const envNoSandbox = parseOptionalBool(process.env.ST_CHROME_NO_SANDBOX);
+  return {
+    ...parsed,
+    url: url.href,
+    basicAuthUsername: process.env.ST_BASIC_AUTH_USERNAME ?? parsed.basicAuthUsername ?? "",
+    chromeExecutable: process.env.ST_CHROME_EXECUTABLE || parsed.chromeExecutable || "",
+    profileDir: process.env.ST_PROFILE_DIR || parsed.profileDir || "",
+    logDir: process.env.ST_RELAY_LOG_DIR || parsed.logDir || "",
+    headless: envHeadless ?? (parsed.headless !== false),
+    ignoreHTTPSErrors: envIgnoreHttps ?? (parsed.ignoreHTTPSErrors === true),
+    noSandbox: envNoSandbox ?? (parsed.noSandbox === true || process.platform === "linux"),
+    configPath,
+  };
+}
+
+function resolveChromeExecutable(config) {
+  if (config.chromeExecutable) {
+    return requireFile(expandHome(config.chromeExecutable), "Chrome 可执行文件");
+  }
+  const candidates = [
+    "/usr/bin/chromium-browser",
+    "/usr/bin/chromium",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/google-chrome",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error("未找到可用的 Chrome / Chromium 可执行文件，请设置 ST_CHROME_EXECUTABLE 或 chromeExecutable");
+}
+
+function cleanStaleProfileLocks(profileDir) {
+  for (const lockName of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
+    try {
+      fs.rmSync(path.join(profileDir, lockName), { force: true });
+    } catch {
+      // Ignore if absent or read-only.
+    }
+  }
 }
 
 function readBasicAuthPassword(config) {
@@ -160,12 +220,16 @@ async function probeRelayPage(page) {
 }
 
 async function main() {
-  rotateLogsIfNeeded();
   const config = loadConfig();
-  const executablePath = requireFile(expandHome(config.chromeExecutable), "Chrome 可执行文件");
-  const profileDir = expandHome(config.profileDir || "~/Library/Application Support/SillyTavern-IM-Bridge");
+  rotateLogsIfNeeded(config.logDir);
+  const executablePath = resolveChromeExecutable(config);
+  const defaultProfileDir = process.platform === "darwin"
+    ? "~/Library/Application Support/SillyTavern-IM-Bridge"
+    : path.join(os.homedir(), ".local", "share", "sillytavern-im-bridge-relay");
+  const profileDir = expandHome(config.profileDir || defaultProfileDir);
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   try { fs.chmodSync(profileDir, 0o700); } catch { /* best effort */ }
+  cleanStaleProfileLocks(profileDir);
 
   const password = readBasicAuthPassword(config);
   const httpCredentials = config.basicAuthUsername
@@ -176,7 +240,8 @@ async function main() {
   logInfo(`酒馆地址：${config.url}`);
   logInfo(`Profile：${profileDir}`);
 
-  const targetHost = new URL(config.url).hostname;
+  const parsedTargetUrl = new URL(config.url);
+  const targetHost = parsedTargetUrl.hostname;
   const proxyBypassHosts = [
     "<-loopback>",
     "192.168.0.0/16",
@@ -198,6 +263,17 @@ async function main() {
     "--wm-window-animations-disabled",
     `--proxy-bypass-list=${proxyBypassHosts}`,
   ];
+  if (parsedTargetUrl.protocol === "http:") {
+    chromeArgs.push(`--unsafely-treat-insecure-origin-as-secure=${parsedTargetUrl.origin}`);
+  }
+  if (config.noSandbox) {
+    chromeArgs.push(
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-gpu",
+    );
+  }
   if (headless) {
     chromeArgs.push("--animation-duration-scale=0");
   }
@@ -300,7 +376,7 @@ async function main() {
         if (stopping || checking) return;
         checking = true;
         try {
-          rotateLogsIfNeeded();
+          rotateLogsIfNeeded(config.logDir);
           const probe = await probeRelayPage(page);
           if (probe.online || probe.busy) {
             consecutiveOffline = 0;
