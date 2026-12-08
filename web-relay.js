@@ -8,7 +8,7 @@ const ENABLED_KEY = "st-im-bridge.web-relay.enabled";
 const WORKER_KEY = "st-im-bridge.web-relay.worker-id";
 const SETTINGS_BACKUP_KEY = "st-im-bridge.global-settings.backup.v1";
 const PRESET_PANEL_ROOT_ID = "th-orb-prism-v2";
-const RELAY_VERSION = "1.4.6";
+const RELAY_VERSION = "1.4.7";
 // Advertised to the server: "cancel" = can stop an in-flight ST generation and settle the job.
 // "job-proof": records a job-bound proof of which chat messages this job produced (see finalizeProof).
 // "stream-preview": pushes live assistant text previews over active heartbeats while generating.
@@ -947,11 +947,19 @@ async function ensureTarget(job) {
   context = getContext();
   // The chat this job starts from (page memory was just reloaded from ST's file). The server compares this with
   // its own pre-job backup, so a job that started from a different state can never be cleaned up or adopted.
+  const lastMessage = context.chat.length > 0 ? context.chat[context.chat.length - 1] : null;
   jobControl.baseline = {
     hash: bodyHash(context.chat),
     length: context.chat.length,
-    lastSignature: context.chat.length > 0 ? messageSignature(context.chat[context.chat.length - 1]) : null,
-    lastRef: context.chat.length > 0 ? context.chat[context.chat.length - 1] : null,
+    lastSignature: lastMessage ? messageSignature(lastMessage) : null,
+    lastRef: lastMessage,
+    lastIsUser: Boolean(
+      lastMessage
+      && !lastMessage.is_system
+      && lastMessage.is_user
+      && typeof lastMessage.mes === "string"
+      && lastMessage.mes.trim(),
+    ),
   };
   return context;
 }
@@ -992,24 +1000,41 @@ function latestAssistant(context) {
   return null;
 }
 
+let stSaveCancellerPromise = null;
+
+function cancelPendingStSaves() {
+  if (!stSaveCancellerPromise) {
+    stSaveCancellerPromise = Promise.all([
+      import("../../../extensions.js").catch(() => null),
+      import("../../../../script.js").catch(() => null),
+    ]).then(([extMod, scriptMod]) => () => {
+      try { scriptMod?.cancelDebouncedChatSave?.(); } catch { /* noop */ }
+      try { extMod?.cancelDebouncedMetadataSave?.(); } catch { /* noop */ }
+    });
+  }
+  return stSaveCancellerPromise.then((fn) => fn());
+}
+
 async function saveChatNow(context) {
+  await cancelPendingStSaves();
   // Report completion only after ST itself has flushed the chat file.
   if (typeof context.saveChat === "function") await context.saveChat();
+  await cancelPendingStSaves();
 }
 
 /**
  * The messages THIS job produced, by position and identity.
  *  - send: everything after the chat the job started from
- *  - regenerate: from the reply being replaced onward; if ST left that exact reply untouched (same message object, same
- *    content: a no-op), nothing was produced, so the region starts after it and is empty
+ *  - regenerate: from the reply being replaced onward (or after baseline when ST answers a dangling user tail); if ST
+ *    left that exact reply untouched (same message object, same content: a no-op), nothing was produced
  * Never a text comparison: a genuinely new reply that reads the same as an earlier one is still owned.
  */
 function ownedRegion(context, job) {
   const baseline = jobControl.baseline;
   if (!baseline) return null;
-  let ownedFrom = job.operation === "send" ? baseline.length : baseline.length - 1;
+  let ownedFrom = (job.operation === "send" || baseline.lastIsUser) ? baseline.length : baseline.length - 1;
   if (ownedFrom < 0 || context.chat.length < ownedFrom) return null;
-  if (job.operation === "regenerate") {
+  if (job.operation === "regenerate" && !baseline.lastIsUser) {
     const first = context.chat[ownedFrom];
     if (first && first === baseline.lastRef && messageSignature(first) === baseline.lastSignature) {
       ownedFrom = baseline.length;
@@ -1055,16 +1080,21 @@ function describeOwnedResult(context, job) {
 async function finalizeProof(job) {
   const baseline = jobControl.baseline;
   if (!baseline) return null;
+  await cancelPendingStSaves();
   const context = getContext();
   const target = currentTarget(context);
   if (target.avatar !== job.avatar || normalizeChatId(target.chatId) !== normalizeChatId(job.chatFile)) return null;
   const region = ownedRegion(context, job);
   if (!region) return null;
-  if (region.owned.length > 0) {
-    for (const message of region.owned) {
-      const extra = message.extra && typeof message.extra === "object" ? message.extra : {};
-      message.extra = { ...extra, [JOB_OWNER_KEY]: job.id };
-    }
+  for (const message of region.owned) {
+    const extra = message.extra && typeof message.extra === "object" ? message.extra : {};
+    message.extra = { ...extra, [JOB_OWNER_KEY]: job.id };
+  }
+  const currentHash = bodyHash(context.chat);
+  // Flush whenever the page mutated `context.chat` (including regenerate popping the previous reply before aborting),
+  // so ST's file on disk matches `finalHash`/`finalLength` and no delayed debounced save can fire after reconciliation.
+  // An idle failure that did not mutate `context.chat` still skips saving so another tab's write is never overwritten.
+  if (region.owned.length > 0 || context.chat.length !== baseline.length || currentHash !== baseline.hash) {
     await saveChatNow(context);
   }
   return {
@@ -1195,8 +1225,16 @@ async function executeJob(job) {
         textarea.value = String(job.text ?? "");
         textarea.dispatchEvent(new Event("input", { bubbles: true }));
       } else if (job.operation === "regenerate") {
+        const lastMessage = context.chat[context.chat.length - 1];
+        const tailIsUser = Boolean(
+          lastMessage
+          && !lastMessage.is_system
+          && lastMessage.is_user
+          && typeof lastMessage.mes === "string"
+          && lastMessage.mes.trim(),
+        );
         const before = latestAssistant(context);
-        if (!before) throw new Error("当前会话没有可重新生成的角色回复");
+        if (!tailIsUser && !before) throw new Error("当前会话没有可重新生成的角色回复");
       } else {
         throw new Error(`不支持的网页中继操作：${job.operation}`);
       }

@@ -294,6 +294,7 @@ class RunnerProcessManager {
     this.memoryChecking = false;
     this.lastExitMessage = null;
     this.onlineWaiters = new Set();
+    this.stoppingChildren = new WeakSet();
     this.actionChain = Promise.resolve();
   }
 
@@ -446,7 +447,7 @@ class RunnerProcessManager {
         this.childOnline = false;
       }
       this.notifyOnlineWaiters();
-      if (this.shuttingDown || !this.desiredRunning) {
+      if (this.shuttingDown || !this.desiredRunning || this.stoppingChildren.has(child)) {
         logInfo(`runner 子进程已停止 (code=${code ?? "null"}, signal=${signal ?? "null"})`);
         return;
       }
@@ -468,6 +469,7 @@ class RunnerProcessManager {
     this.clearRestartTimer();
     const child = this.child;
     if (!child) return;
+    this.stoppingChildren.add(child);
     await new Promise((resolve) => {
       let settled = false;
       const finish = () => {
